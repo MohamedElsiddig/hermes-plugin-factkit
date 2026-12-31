@@ -21,8 +21,9 @@ review/apply operations on the store.
 
 ## Requirements
 
-- Hermes Agent with the `holographic` memory provider enabled and an existing
-  `~/.hermes/memory_store.db`.
+- Hermes Agent **1.1.0 or newer** (the plugin uses the official Python plugin
+  SDK, `hermes_sdk`) with the `holographic` memory provider enabled and an
+  existing `~/.hermes/memory_store.db`.
 - An OpenAI-compatible embeddings endpoint. The default is a local server at
   `http://127.0.0.1:1234/v1` (LM Studio, llama.cpp server, vLLM, Ollama's
   OpenAI-compatible API). Nothing is uploaded anywhere else.
@@ -48,6 +49,21 @@ hermes plugins list | grep factkit        # status: enabled
 ```
 
 Restart the gateway if it is already running so the hooks are registered.
+
+## Plugin SDK
+
+The entry point is `plugin = hermes_sdk.Plugin()` with `@plugin.on(...)` handlers
+(`turn.before_start`, `tool.transform_result`, `turn.end`) — no legacy
+`register(ctx)` and no imports of Hermes internals. Settings, secrets, the data
+directory and the profile home come from `ctx.services`; `config.yaml`, the
+`FACTKIT_*` environment variables and the standalone `factkit` CLI keep working.
+
+Check it with:
+
+```bash
+hermes plugins validate ~/.hermes/plugins/factkit --require-sdk
+hermes plugins manifest ~/.hermes/plugins/factkit --check
+```
 
 ## Configure
 
@@ -178,7 +194,7 @@ copy `config.yaml` somewhere else if you want to keep the settings.
 
 ```
 plugin.yaml            manifest (name, version, hooks, repository, update_url)
-__init__.py            plugin entry point: register() + the three hooks
+__init__.py            plugin entry point: hermes_sdk.Plugin() + the three hooks
 factkit/holo.py        store access, prefetch, fusion, pending indexing
 factkit/{config,embed,vectors,units,embedcache,maintenance}.py
 config.example.yaml    settings template (also shipped as config.yaml.example,
@@ -196,6 +212,7 @@ update.yaml            auto-update feed read by `hermes plugins check-updates`
   update feed/`git pull` you ask for.
 - The plugin never writes to the `facts` table from a hook; `on_session_end`
   only adds embeddings for facts that already exist.
+- Requires Hermes 1.1.0+ (`hermes_sdk`); on older hosts the plugin will not load.
 
 ## License
 

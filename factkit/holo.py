@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -20,13 +21,27 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+_PLUGIN_DATA_DIR = None
+_HERMES_HOME_OVERRIDE = None
+
+
+def set_plugin_data_dir(path) -> None:
+    """Point factkit's own data files at the host's profile directory (or None)."""
+    global _PLUGIN_DATA_DIR
+    _PLUGIN_DATA_DIR = Path(path) if path else None
+
+
+def set_hermes_home(path) -> None:
+    """Use the host's serving profile home (or None to resolve from the env)."""
+    global _HERMES_HOME_OVERRIDE
+    _HERMES_HOME_OVERRIDE = Path(path) if path else None
+
+
 def _hermes_home() -> Path:
     """Hermes home, resolved per call (the host may change it at runtime)."""
-    try:
-        from hermes_constants import get_hermes_home  # type: ignore
-        return Path(get_hermes_home())
-    except Exception:  # pragma: no cover - outside Hermes
-        return Path.home() / ".hermes"
+    if _HERMES_HOME_OVERRIDE is not None:
+        return _HERMES_HOME_OVERRIDE
+    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 # --------------------------------------------------------------------- store
@@ -135,6 +150,11 @@ class ReadOnlyStore:
             self._conn = self._open_snapshot(self.db_path, refresh=True)
             self._conn.row_factory = sqlite3.Row
             return [dict(r) for r in self._conn.execute(sql, params)]
+
+    def _one(self, sql: str, params=()) -> dict | None:
+        """First row as a dict, or None. Reads only; writes stay refused."""
+        rows = self.read(sql, params)
+        return rows[0] if rows else None
 
     def count_facts(self) -> int:
         row = self._connection().execute("SELECT COUNT(*) AS n FROM facts").fetchone()
@@ -450,27 +470,17 @@ CREATE INDEX IF NOT EXISTS idx_factkit_emb_model ON fact_embeddings(model);
 
 def _factkit_vectors_db_path(*, create: bool = True) -> Path:
     """Where factkit's vectors live; ``create=False`` never touches the disk."""
-    try:
-        from plugins import plugin_storage  # type: ignore
-        if create:
-            try:
-                conn = plugin_storage.plugin_db("factkit")
-                dbp = Path(conn.execute("PRAGMA database_list").fetchone()[2])
-                conn.close()
-                if dbp and str(dbp) != ":memory:":
-                    return dbp
-            except Exception:
-                pass
-        try:
-            return plugin_storage.plugin_data_dir("factkit") / "facts.db"
-        except Exception:
-            pass
-    except Exception:
-        pass
-    base = _hermes_home() / "plugins" / "factkit"
+    if _PLUGIN_DATA_DIR is not None:
+        base, name = Path(_PLUGIN_DATA_DIR), "data.db"
+    else:
+        legacy = _hermes_home() / "plugin-data" / "factkit" / "data.db"
+        if legacy.exists():
+            base, name = legacy.parent, "data.db"
+        else:
+            base, name = _hermes_home() / "plugins" / "factkit", "facts.db"
     if create:
         base.mkdir(parents=True, exist_ok=True)
-    return base / "facts.db"
+    return base / name
 
 
 def _factkit_vectors_conn(readonly: bool = False, create: bool = True):
@@ -914,6 +924,8 @@ def apply_conflict(store, pair: dict, *, dry_run: bool = True, batch_id: str | N
     if dry_run:
         return {"ok": True, "dry_run": True, "keep": keep_id, "retire": retire_id,
                 "action": "update keep + remove retire"}
+    if not callable(getattr(store, "update_fact", None)):
+        raise AttributeError(f"{type(store).__name__} object has no write path (update_fact)")
 
     # 0. record when the old claim stopped and the kept one started, before
     #    the tombstone snapshots and the retirement deletes the row
@@ -1009,6 +1021,8 @@ def apply_merge(store, pair: dict, *, dry_run: bool = True, batch_id: str | None
     keep_id, retire_id = int(pair["keep"]), int(pair["retire"])
     if dry_run:
         return {"ok": True, "dry_run": True, "keep": keep_id, "retire": retire_id}
+    if not callable(getattr(store, "update_fact", None)):
+        raise AttributeError(f"{type(store).__name__} object has no write path (update_fact)")
     keep = store._one("SELECT content FROM facts WHERE fact_id = ?", (keep_id,))
     retire = store._one("SELECT content FROM facts WHERE fact_id = ?", (retire_id,))
     if keep is None or retire is None:
@@ -1515,19 +1529,32 @@ def plugin_health() -> dict:
     module with empty counters, while a hook-hosted caller sees the real
     numbers. Any import or call failure degrades to ``{}`` silently.
     """
-    import importlib
+    import sys
 
-    for name in ("plugins.factkit", "factkit_plugin"):
-        try:
-            module = importlib.import_module(name)
-        except Exception:  # noqa: BLE001 - not installed, or half-imported
+    names = []
+    package = __package__ or ""
+    if package.endswith(".factkit"):
+        names.append(package.rsplit(".", 1)[0])
+    names.append("factkit_plugin")
+    modules = [sys.modules.get(name) for name in names]
+    modules.extend(
+        module for name, module in list(sys.modules.items())
+        if name.endswith(".factkit")
+    )
+    seen = set()
+    for module in modules:
+        if module is None or id(module) in seen:
             continue
+        seen.add(id(module))
         health_fn = getattr(module, "health", None)
-        if callable(health_fn):
-            try:
-                return dict(health_fn())
-            except Exception:  # noqa: BLE001
-                continue
+        if not callable(health_fn):
+            continue
+        try:
+            result = health_fn()
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(result, dict):
+            return dict(result)
     return {}
 
 
